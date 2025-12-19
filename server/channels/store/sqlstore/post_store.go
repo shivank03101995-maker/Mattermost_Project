@@ -4,8 +4,14 @@
 package sqlstore
 
 import (
+	"crypto/aes"
+	"crypto/cipher"
+	"crypto/rand"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/base64"
 	"fmt"
+	"io"
 	"reflect"
 	"regexp"
 	"strings"
@@ -33,6 +39,10 @@ type SqlPostStore struct {
 	metrics           einterfaces.MetricsInterface
 	maxPostSizeOnce   sync.Once
 	maxPostSizeCached int
+
+	encryptKeyOnce sync.Once
+	encryptKey     []byte
+	encryptKeyErr  error
 }
 
 type postWithExtra struct {
@@ -145,6 +155,139 @@ func newSqlPostStore(sqlStore *SqlStore, metrics einterfaces.MetricsInterface) s
 	}
 }
 
+const (
+	postEncryptionPrefix = "enc::v1::"
+)
+
+func (s *SqlPostStore) isPostEncryptionEnabled() bool {
+	return s.settings != nil && s.settings.AtRestEncryptKey != nil && *s.settings.AtRestEncryptKey != ""
+}
+
+func (s *SqlPostStore) getPostEncryptionKey() ([]byte, error) {
+	s.encryptKeyOnce.Do(func() {
+		if !s.isPostEncryptionEnabled() {
+			s.encryptKeyErr = errors.New("at rest encryption key not configured")
+			return
+		}
+		// Derive a 32-byte key from the configured secret to avoid size issues.
+		sum := sha256.Sum256([]byte(*s.settings.AtRestEncryptKey))
+		s.encryptKey = sum[:]
+	})
+	return s.encryptKey, s.encryptKeyErr
+}
+
+func encryptPostMessage(key []byte, message string) (string, error) {
+	if message == "" || strings.HasPrefix(message, postEncryptionPrefix) {
+		return message, nil
+	}
+
+	block, err := aes.NewCipher(key)
+	if err != nil {
+		return "", err
+	}
+
+	gcm, err := cipher.NewGCM(block)
+	if err != nil {
+		return "", err
+	}
+
+	nonce := make([]byte, gcm.NonceSize())
+	if _, err = io.ReadFull(rand.Reader, nonce); err != nil {
+		return "", err
+	}
+
+	sealed := gcm.Seal(nil, nonce, []byte(message), nil)
+	encoded := base64.StdEncoding.EncodeToString(append(nonce, sealed...)) //nolint:makezero
+
+	return postEncryptionPrefix + encoded, nil
+}
+
+func decryptPostMessage(key []byte, message string) (string, error) {
+	if message == "" || !strings.HasPrefix(message, postEncryptionPrefix) {
+		return message, nil
+	}
+
+	encoded := strings.TrimPrefix(message, postEncryptionPrefix)
+	raw, err := base64.StdEncoding.DecodeString(encoded)
+	if err != nil {
+		return "", err
+	}
+
+	block, err := aes.NewCipher(key)
+	if err != nil {
+		return "", err
+	}
+
+	gcm, err := cipher.NewGCM(block)
+	if err != nil {
+		return "", err
+	}
+
+	nonceSize := gcm.NonceSize()
+	if len(raw) < nonceSize {
+		return "", errors.New("ciphertext too short")
+	}
+
+	nonce, ciphertext := raw[:nonceSize], raw[nonceSize:]
+	plain, err := gcm.Open(nil, nonce, ciphertext, nil)
+	if err != nil {
+		return "", err
+	}
+
+	return string(plain), nil
+}
+
+func (s *SqlPostStore) encryptPosts(posts ...*model.Post) error {
+	if !s.isPostEncryptionEnabled() {
+		return nil
+	}
+
+	key, err := s.getPostEncryptionKey()
+	if err != nil {
+		return err
+	}
+
+	for _, p := range posts {
+		encrypted, encErr := encryptPostMessage(key, p.Message)
+		if encErr != nil {
+			return encErr
+		}
+		p.Message = encrypted
+	}
+	return nil
+}
+
+func (s *SqlPostStore) decryptPosts(posts ...*model.Post) error {
+	if !s.isPostEncryptionEnabled() {
+		return nil
+	}
+
+	key, err := s.getPostEncryptionKey()
+	if err != nil {
+		return err
+	}
+
+	for _, p := range posts {
+		decrypted, decErr := decryptPostMessage(key, p.Message)
+		if decErr != nil {
+			return decErr
+		}
+		p.Message = decrypted
+	}
+	return nil
+}
+
+func (s *SqlPostStore) decryptPostList(list *model.PostList) error {
+	if list == nil {
+		return nil
+	}
+	posts := make([]*model.Post, 0, len(list.Posts))
+	for _, p := range list.Posts {
+		posts = append(posts, p)
+	}
+	return s.decryptPosts(posts...)
+}
+
 func (s *SqlPostStore) SaveMultiple(rctx request.CTX, posts []*model.Post) ([]*model.Post, int, error) {
 	channelNewPosts := make(map[string]int)
 	channelNewRootPosts := make(map[string]int)
@@ -164,6 +307,10 @@ func (s *SqlPostStore) SaveMultiple(rctx request.CTX, posts []*model.Post) ([]*m
 			return nil, idx, err
 		}
 		post.ValidateProps(rctx.Logger())
+
+		if err := s.encryptPosts(post); err != nil {
+			return nil, idx, errors.Wrap(err, "failed to encrypt post message")
+		}
 
 		if post.Type == model.PostTypeBurnOnRead {
 			expireAt := post.GetProp(model.PostPropsExpireAt)
@@ -326,6 +473,11 @@ func (s *SqlPostStore) SaveMultiple(rctx request.CTX, posts []*model.Post) ([]*m
 		}
 	}
 
+	// Decrypt posts before returning so callers (e.g., create/update APIs) see plaintext.
+	if err := s.decryptPosts(posts...); err != nil {
+		return nil, -1, errors.Wrap(err, "failed to decrypt posts after save")
+	}
+
 	return posts, -1, nil
 }
 
@@ -394,6 +546,10 @@ func (s *SqlPostStore) Update(rctx request.CTX, newPost *model.Post, oldPost *mo
 		return nil, err
 	}
 	newPost.ValidateProps(rctx.Logger())
+
+	if err := s.encryptPosts(newPost); err != nil {
+		return nil, errors.Wrap(err, "failed to encrypt post message")
+	}
 
 	if _, err := s.GetMaster().NamedExec(`UPDATE Posts
 		SET CreateAt=:CreateAt,
@@ -743,6 +899,10 @@ func (s *SqlPostStore) getPostWithCollapsedThreads(rctx request.CTX, id, userID 
 	}
 	list.HasNext = &hasNext
 
+	if err := s.decryptPostList(list); err != nil {
+		return nil, errors.Wrap(err, "failed to decrypt post list")
+	}
+
 	return list, nil
 }
 
@@ -919,6 +1079,9 @@ func (s *SqlPostStore) Get(rctx request.CTX, id string, opts model.GetPostsOptio
 		}
 		pl.HasNext = &hasNext
 	}
+	if err := s.decryptPostList(pl); err != nil {
+		return nil, errors.Wrap(err, "failed to decrypt posts")
+	}
 	return pl, nil
 }
 
@@ -951,6 +1114,9 @@ func (s *SqlPostStore) GetSingle(rctx request.CTX, id string, inclDeleted bool) 
 		}
 
 		return nil, errors.Wrapf(err, "failed to get Post with id=%s", id)
+	}
+	if err := s.decryptPosts(&post); err != nil {
+		return nil, errors.Wrap(err, "failed to decrypt post")
 	}
 	return &post, nil
 }
@@ -1296,6 +1462,10 @@ func (s *SqlPostStore) prepareThreadedResponse(rctx request.CTX, posts []*postWi
 		list.AddOrder(posts[idx].Id)
 	}
 
+	if err := s.decryptPostList(list); err != nil {
+		return nil, errors.Wrap(err, "failed to decrypt posts")
+	}
+
 	return list, nil
 }
 
@@ -1380,6 +1550,10 @@ func (s *SqlPostStore) GetPosts(rctx request.CTX, options model.GetPostsOptions,
 	}
 
 	list.MakeNonNil()
+
+	if err := s.decryptPostList(list); err != nil {
+		return nil, errors.Wrap(err, "failed to decrypt posts")
+	}
 
 	return list, nil
 }
@@ -1469,6 +1643,10 @@ func (s *SqlPostStore) GetPostsSince(rctx request.CTX, options model.GetPostsSin
 		}
 	}
 
+	if err := s.decryptPostList(list); err != nil {
+		return nil, errors.Wrap(err, "failed to decrypt posts")
+	}
+
 	return list, nil
 }
 
@@ -1546,6 +1724,10 @@ func (s *SqlPostStore) GetPostsSinceForSync(options model.GetPostsSinceForSyncOp
 	err = s.GetReplica().Select(&posts, queryString, args...)
 	if err != nil {
 		return nil, cursor, errors.Wrapf(err, "error getting Posts with channelId=%s", options.ChannelId)
+	}
+
+	if err := s.decryptPosts(posts...); err != nil {
+		return nil, cursor, errors.Wrap(err, "failed to decrypt posts")
 	}
 
 	if len(posts) != 0 {
@@ -1684,6 +1866,10 @@ func (s *SqlPostStore) GetPostsByThread(threadId string, since int64) ([]*model.
 		return nil, errors.Wrap(err, "failed to fetch thread posts")
 	}
 
+	if err := s.decryptPosts(result...); err != nil {
+		return nil, errors.Wrap(err, "failed to decrypt posts")
+	}
+
 	return result, nil
 }
 
@@ -1801,6 +1987,10 @@ func (s *SqlPostStore) getPostsAround(rctx request.CTX, before bool, options mod
 
 	for _, p := range parents {
 		list.AddPost(p)
+	}
+
+	if err := s.decryptPostList(list); err != nil {
+		return nil, errors.Wrap(err, "failed to decrypt posts")
 	}
 
 	return list, nil
@@ -2202,6 +2392,8 @@ func (s *SqlPostStore) search(teamId string, userId string, params *model.Search
 		return list, nil
 	}
 
+	encryptionEnabled := s.isPostEncryptionEnabled()
+
 	baseQuery := s.getQueryBuilder().Select(
 		"*",
 		"(SELECT COUNT(*) FROM Posts WHERE Posts.RootId = (CASE WHEN q2.RootId = '' THEN q2.Id ELSE q2.RootId END) AND Posts.DeleteAt = 0) as ReplyCount",
@@ -2240,53 +2432,55 @@ func (s *SqlPostStore) search(teamId string, userId string, params *model.Search
 	if terms == "" && excludedTerms == "" {
 		// we've already confirmed that we have a channel or user to search for
 	} else {
-		// Parse text for wildcards
-		terms = wildCardRegex.ReplaceAllLiteralString(terms, ":* ")
-		excludedTerms = wildCardRegex.ReplaceAllLiteralString(excludedTerms, ":* ")
+		if !encryptionEnabled {
+			// Parse text for wildcards
+			terms = wildCardRegex.ReplaceAllLiteralString(terms, ":* ")
+			excludedTerms = wildCardRegex.ReplaceAllLiteralString(excludedTerms, ":* ")
 
-		simpleSearch := false
-		// Replace spaces with to_tsquery symbols
-		replaceSpaces := func(input string, excludedInput bool) string {
-			if input == "" {
+			simpleSearch := false
+			// Replace spaces with to_tsquery symbols
+			replaceSpaces := func(input string, excludedInput bool) string {
+				if input == "" {
+					return input
+				}
+
+				// Remove extra spaces
+				input = strings.Join(strings.Fields(input), " ")
+
+				// Replace spaces within quoted strings with '<->'
+				input = quotedStringsRegex.ReplaceAllStringFunc(input, func(match string) string {
+					// If the whole search term is a quoted string,
+					// we don't want to do stemming.
+					if input == match {
+						simpleSearch = true
+					}
+					return strings.Replace(match, " ", "<->", -1)
+				})
+
+				// Replace spaces outside of quoted substrings with '&' or '|'
+				replacer := "&"
+				if excludedInput || params.OrTerms {
+					replacer = "|"
+				}
+				input = strings.Replace(input, " ", replacer, -1)
+
 				return input
 			}
 
-			// Remove extra spaces
-			input = strings.Join(strings.Fields(input), " ")
-
-			// Replace spaces within quoted strings with '<->'
-			input = quotedStringsRegex.ReplaceAllStringFunc(input, func(match string) string {
-				// If the whole search term is a quoted string,
-				// we don't want to do stemming.
-				if input == match {
-					simpleSearch = true
-				}
-				return strings.Replace(match, " ", "<->", -1)
-			})
-
-			// Replace spaces outside of quoted substrings with '&' or '|'
-			replacer := "&"
-			if excludedInput || params.OrTerms {
-				replacer = "|"
+			tsQueryClause := replaceSpaces(terms, false)
+			excludedClause := replaceSpaces(excludedTerms, true)
+			if excludedClause != "" {
+				tsQueryClause += " &!(" + excludedClause + ")"
 			}
-			input = strings.Replace(input, " ", replacer, -1)
 
-			return input
+			textSearchCfg := s.pgDefaultTextSearchConfig
+			if simpleSearch {
+				textSearchCfg = "simple"
+			}
+
+			searchClause := fmt.Sprintf("to_tsvector('%[1]s', %[2]s) @@  to_tsquery('%[1]s', ?)", textSearchCfg, searchType)
+			baseQuery = baseQuery.Where(searchClause, tsQueryClause)
 		}
-
-		tsQueryClause := replaceSpaces(terms, false)
-		excludedClause := replaceSpaces(excludedTerms, true)
-		if excludedClause != "" {
-			tsQueryClause += " &!(" + excludedClause + ")"
-		}
-
-		textSearchCfg := s.pgDefaultTextSearchConfig
-		if simpleSearch {
-			textSearchCfg = "simple"
-		}
-
-		searchClause := fmt.Sprintf("to_tsvector('%[1]s', %[2]s) @@  to_tsquery('%[1]s', ?)", textSearchCfg, searchType)
-		baseQuery = baseQuery.Where(searchClause, tsQueryClause)
 	}
 
 	inQuery := s.getSubQueryBuilder().Select("Id").
@@ -2323,11 +2517,71 @@ func (s *SqlPostStore) search(teamId string, userId string, params *model.Search
 		mlog.Warn("Query error searching posts.", mlog.String("error", trimInput(err.Error())))
 		// Don't return the error to the caller as it is of no use to the user. Instead return an empty set of search results.
 	} else {
+		if err := s.decryptPosts(posts...); err != nil {
+			return nil, errors.Wrap(err, "failed to decrypt search results")
+		}
+
+		normalizeTerms := func(input string) []string {
+			if input == "" {
+				return nil
+			}
+			trimmed := strings.ReplaceAll(input, "\"", "")
+			trimmed = strings.ReplaceAll(trimmed, "*", "")
+			parts := strings.Fields(trimmed)
+			for i := range parts {
+				parts[i] = strings.ToLower(parts[i])
+			}
+			return parts
+		}
+
+		includeTerms := normalizeTerms(params.Terms)
+		excludeTerms := normalizeTerms(params.ExcludedTerms)
+
+		matchesTerms := func(msg string) bool {
+			if len(includeTerms) == 0 && len(excludeTerms) == 0 {
+				return true
+			}
+			lowerMsg := strings.ToLower(msg)
+
+			if len(includeTerms) > 0 {
+				if params.OrTerms {
+					found := false
+					for _, t := range includeTerms {
+						if strings.Contains(lowerMsg, t) {
+							found = true
+							break
+						}
+					}
+					if !found {
+						return false
+					}
+				} else {
+					for _, t := range includeTerms {
+						if !strings.Contains(lowerMsg, t) {
+							return false
+						}
+					}
+				}
+			}
+
+			for _, t := range excludeTerms {
+				if strings.Contains(lowerMsg, t) {
+					return false
+				}
+			}
+			return true
+		}
+
 		for _, p := range posts {
 			// exclude burn on read posts from search results
 			if p.Type == model.PostTypeBurnOnRead {
 				continue
 			}
+
+			if encryptionEnabled && !matchesTerms(p.Message) {
+				continue
+			}
+
 			if searchType == "Hashtags" {
 				exactMatch := false
 				for tag := range strings.SplitSeq(p.Hashtags, " ") {
@@ -2345,6 +2599,9 @@ func (s *SqlPostStore) search(teamId string, userId string, params *model.Search
 		}
 	}
 	list.MakeNonNil()
+	if err := s.decryptPostList(list); err != nil {
+		return nil, errors.Wrap(err, "failed to decrypt search posts")
+	}
 	return list, nil
 }
 
@@ -2606,6 +2863,9 @@ func (s *SqlPostStore) GetPostsCreatedAt(channelId string, time int64) ([]*model
 	if err != nil {
 		return nil, errors.Wrapf(err, "failed to find Posts with channelId=%s", channelId)
 	}
+	if err := s.decryptPosts(posts...); err != nil {
+		return nil, errors.Wrap(err, "failed to decrypt posts")
+	}
 	return posts, nil
 }
 
@@ -2627,6 +2887,9 @@ func (s *SqlPostStore) GetPostsByIds(postIds []string) ([]*model.Post, error) {
 	}
 	if len(posts) == 0 {
 		return nil, store.NewErrNotFound("Post", fmt.Sprintf("postIds=%v", postIds))
+	}
+	if err := s.decryptPosts(posts...); err != nil {
+		return nil, errors.Wrap(err, "failed to decrypt posts")
 	}
 	return posts, nil
 }
@@ -2654,6 +2917,10 @@ func (s *SqlPostStore) GetEditHistoryForPost(postId string) ([]*model.Post, erro
 
 	if len(posts) == 0 {
 		return nil, store.NewErrNotFound("failed to find post history", postId)
+	}
+
+	if err := s.decryptPosts(posts...); err != nil {
+		return nil, errors.Wrap(err, "failed to decrypt post history")
 	}
 
 	return posts, nil
@@ -2686,6 +2953,20 @@ func (s *SqlPostStore) GetPostsBatchForIndexing(startTime int64, startPostID str
 	err = s.GetSearchReplicaX().Select(&posts, query, startTime, startPostID, limit)
 	if err != nil {
 		return nil, errors.Wrap(err, "failed to find Posts")
+	}
+
+	if s.isPostEncryptionEnabled() {
+		key, keyErr := s.getPostEncryptionKey()
+		if keyErr != nil {
+			return nil, errors.Wrap(keyErr, "failed to derive encryption key")
+		}
+		for _, p := range posts {
+			plain, decErr := decryptPostMessage(key, p.Message)
+			if decErr != nil {
+				return nil, errors.Wrap(decErr, "failed to decrypt post for indexing")
+			}
+			p.Message = plain
+		}
 	}
 	return posts, nil
 }
@@ -2750,6 +3031,10 @@ func (s *SqlPostStore) GetOldest() (*model.Post, error) {
 		}
 
 		return nil, errors.Wrap(err, "failed to get oldest Post")
+	}
+
+	if err := s.decryptPosts(&post); err != nil {
+		return nil, errors.Wrap(err, "failed to decrypt post")
 	}
 
 	return &post, nil

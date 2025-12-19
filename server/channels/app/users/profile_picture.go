@@ -65,7 +65,11 @@ func (us *UserService) FileBackend() (filestore.FileBackend, error) {
 	if err != nil {
 		return nil, err
 	}
-	return backend, nil
+	var encKey string
+	if us.config().SqlSettings.AtRestEncryptKey != nil {
+		encKey = *us.config().SqlSettings.AtRestEncryptKey
+	}
+	return filestore.NewEncryptedFileBackend(backend, encKey), nil
 }
 
 func (us *UserService) ReadFile(path string) ([]byte, error) {

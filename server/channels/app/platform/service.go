@@ -33,6 +33,13 @@ import (
 	"github.com/mattermost/mattermost/server/v8/platform/shared/filestore"
 )
 
+func getAtRestEncryptKey(cfg *model.Config) string {
+	if cfg == nil || cfg.SqlSettings.AtRestEncryptKey == nil {
+		return ""
+	}
+	return *cfg.SqlSettings.AtRestEncryptKey
+}
+
 // PlatformService is the service for the platform related tasks. It is
 // responsible for non-entity related functionalities that are required
 // by a product such as database access, configuration access, licensing etc.
@@ -350,7 +357,7 @@ func New(sc ServiceConfig, options ...Option) (*PlatformService, error) {
 			return nil, fmt.Errorf("failed to initialize filebackend: %w", err2)
 		}
 
-		ps.filestore = backend
+		ps.filestore = filestore.NewEncryptedFileBackend(backend, getAtRestEncryptKey(ps.Config()))
 	}
 
 	if ps.exportFilestore == nil {
@@ -362,7 +369,7 @@ func New(sc ServiceConfig, options ...Option) (*PlatformService, error) {
 				return nil, fmt.Errorf("failed to initialize export filebackend: %w", errFileBack)
 			}
 
-			ps.exportFilestore = backend
+			ps.exportFilestore = filestore.NewEncryptedFileBackend(backend, getAtRestEncryptKey(ps.Config()))
 		}
 	}
 

@@ -564,6 +564,10 @@ func GetBatchPath(exportDir string, prevPostUpdateAt int64, lastPostUpdateAt int
 func GetExportBackend(rctx request.CTX, config *model.Config) (filestore.FileBackend, error) {
 	insecure := config.ServiceSettings.EnableInsecureOutgoingConnections
 	skipVerify := insecure != nil && *insecure
+	var encKey string
+	if config.SqlSettings.AtRestEncryptKey != nil {
+		encKey = *config.SqlSettings.AtRestEncryptKey
+	}
 
 	if config.FileSettings.DedicatedExportStore != nil && *config.FileSettings.DedicatedExportStore {
 		rctx.Logger().Debug("Worker: using dedicated export filestore", mlog.String("driver_name", *config.FileSettings.ExportDriverName))
@@ -572,14 +576,14 @@ func GetExportBackend(rctx request.CTX, config *model.Config) (filestore.FileBac
 			return nil, errFileBack
 		}
 
-		return backend, nil
+		return filestore.NewEncryptedFileBackend(backend, encKey), nil
 	}
 
 	backend, err := filestore.NewFileBackend(filestore.NewFileBackendSettingsFromConfig(&config.FileSettings, true, skipVerify))
 	if err != nil {
 		return nil, err
 	}
-	return backend, nil
+	return filestore.NewEncryptedFileBackend(backend, encKey), nil
 }
 
 // GetFileAttachmentBackend returns the file backend where file attachments are
@@ -587,12 +591,16 @@ func GetExportBackend(rctx request.CTX, config *model.Config) (filestore.FileBac
 // where the export will be created.
 func GetFileAttachmentBackend(rctx request.CTX, config *model.Config) (filestore.FileBackend, error) {
 	insecure := config.ServiceSettings.EnableInsecureOutgoingConnections
+	var encKey string
+	if config.SqlSettings.AtRestEncryptKey != nil {
+		encKey = *config.SqlSettings.AtRestEncryptKey
+	}
 
 	backend, err := filestore.NewFileBackend(filestore.NewFileBackendSettingsFromConfig(&config.FileSettings, true, insecure != nil && *insecure))
 	if err != nil {
 		return nil, err
 	}
-	return backend, nil
+	return filestore.NewEncryptedFileBackend(backend, encKey), nil
 }
 
 func IsDeletedMsg(post *model.MessageExport) bool {
